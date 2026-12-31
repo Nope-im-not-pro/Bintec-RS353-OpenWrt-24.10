@@ -2,7 +2,8 @@
 
 Programmierkenntnisse sind nicht nötig. Der Weg ist am 31.12.2026 mit Version
 0.1.0 auf einem RS353jv mit Originalfirmware erfolgreich durchlaufen worden.
-Version 0.2.0 unterscheidet sich nur durch den zusätzlichen Treiber `tun`.
+Version 0.2.0 läuft auf demselben Gerät und unterscheidet sich nur durch den
+zusätzlichen Treiber `tun`.
 
 ## So läuft es ab
 

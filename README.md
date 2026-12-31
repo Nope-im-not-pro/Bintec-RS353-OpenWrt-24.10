@@ -5,8 +5,8 @@ Baut OpenWrt **v24.10.8** (Kernel 6.6, DSA) für den bintec elmeg RS353
 
 ## Status
 
-Version 0.1.0 läuft seit dem 31.12.2026 auf einem **RS353jv**. Version 0.2.0
-ergänzt den Treiber `tun`.
+Läuft seit dem 31.12.2026 auf einem **RS353jv**, zuerst mit Version 0.1.0,
+aktuell mit Version 0.2.0 (zusätzlich mit Treiber `tun`).
 
 | Funktion | Stand |
 |---|---|

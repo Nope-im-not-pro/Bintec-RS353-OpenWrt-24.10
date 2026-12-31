@@ -16,7 +16,8 @@
   Flash, Anmeldung nach Stromunterbrechung, Switch-Betrieb.
 - Version 0.2.0 ohne Fehler gebaut, Prüfer für alle drei Images bestanden,
   `kmod-tun` im Manifest.
-- Offen: Start von 0.2.0 am Gerät, Tailscale, DSL, WLAN.
+- Version 0.2.0 läuft auf dem RS353jv.
+- Offen: Tailscale, DSL, WLAN.
 
 ## [0.1.0] - 2026-12-30
 
