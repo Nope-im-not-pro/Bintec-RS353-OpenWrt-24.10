@@ -1,30 +1,47 @@
-# Scripte, die nur fuer interne Nutzung oder zu Testzwecken erstellt wurden
-# Nur zwingend erforderliche Script-Dateien werden ausgenommen.
+*.o
+.DS_Store
+.*.swp
+/env
+/dl
+/.config
+/.config.old
+/bin
+/build_dir
+/staging_dir
+/tmp
+/logs
+/feeds
+/feeds.conf
+/files
+/overlay
+/package/feeds
+/package/openwrt-packages
+key-build*
+*.orig
+*.rej
+*~
+.#*
+*#
+.emacs.desktop*
+TAGS*~
+git-src
+.project
+.cproject
+
+# Lokale Ablagen und interne Skripte/Doku
+__pycache__/
+z_*
 *.sh
-!build_rs353_linux.sh
-# Port-Kit: diese drei Skripte sind Teil des Ports, nicht intern.
-# Ohne sie laesst sich der Build aus dem Repo heraus nicht ausfuehren.
-!port/apply.sh
-!port/phase4.sh
-!port/tree/target/linux/lantiq/base-files/etc/uci-defaults/09_fix_crc.sh
+!003_build_rs353.sh
 *.ps1
 restore.py
-
-
-# Fremde Forks, aus denen der Port stammt. Eigene Klone fremder Repos,
-# ohne lokale Aenderungen. Nicht ins Repo: rund 500 MB Fremdcode ohne
-# Nutzen fuer den Build. Herkunft mit Commit steht in README.md.
-openwrt-RS353_1/
-openwrt-RS353_2/
-
-# Ablage fuer alte/archivierte Dateien (nur lokal, nicht auf GitHub)
-z_*
-
-# Interne Doku nicht auf GitHub pushen: Umsetzungsplaene, Konzepte, TODOs.
-# Nur zwingend oeffentliche Markdown-Dateien sind ausgenommen.
 *.md
 !CHANGELOG.md
 !README*.md
 !LICENSE.md
 !BLUEPRINT*.md
-!BUILD_HOWTO.md
+!INSTALL.md
+!ERKLAERUNG.md
+
+# Vorlagen aus dem OpenWrt-Spiegel, gehoeren nicht zu diesem Projekt
+.github/

@@ -1,0 +1,918 @@
+From: Sebastien Decourriere <sebtx452+openwrt@gmail.com>
+Subject: [PATCH] lantiq: add support for bintec elmeg RS353 (backport to 24.10)
+
+Backport of the DSA based RS353 support from
+https://github.com/armSeb/openwrt-RS353, branch rs353, commits
+d5f6788d5e, b76c945918, db45bb9e36 and 597096369b (kernel 6.18), to
+OpenWrt v24.10.8 (kernel 6.6). BOSS parser, loader quirk and image recipe by
+Simon Wunderlich and Sebastien Decourriere, mkbossimg from firmware-utils
+commit b2a93c6.
+
+Changes for 24.10:
+- PHY LEDs use the lantiq,ledXy properties, intel-xway in 6.6 has no
+  leds {} support, so the 01_leds entries are dropped
+- the PCIe driver of 24.10 reads gpio-reset instead of reset-gpios
+- GPHY firmware is built into the kernel, no xrx200-*-firmware packages
+- RS353 only, the RS123 device is not included
+
+---
+diff --git a/target/linux/generic/config-6.6 b/target/linux/generic/config-6.6
+index 71522a5..0643dd5 100644
+--- a/target/linux/generic/config-6.6
++++ b/target/linux/generic/config-6.6
+@@ -3786,6 +3786,7 @@ CONFIG_MTD_SPI_NOR_SWP_DISABLE_ON_VOLATILE=y
+ CONFIG_MTD_SPLIT=y
+ # CONFIG_MTD_SPLIT_BCM63XX_FW is not set
+ # CONFIG_MTD_SPLIT_BCM_WFI_FW is not set
++# CONFIG_MTD_SPLIT_BINTEC_FW is not set
+ # CONFIG_MTD_SPLIT_BRNIMAGE_FW is not set
+ # CONFIG_MTD_SPLIT_ELF_FW is not set
+ # CONFIG_MTD_SPLIT_EVA_FW is not set
+diff --git a/target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig b/target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig
+index 17d5908..b330f80 100644
+--- a/target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig
++++ b/target/linux/generic/files/drivers/mtd/mtdsplit/Kconfig
+@@ -110,3 +110,8 @@ config MTD_SPLIT_SEIL_FW
+ 	bool "IIJ SEIL firmware parser"
+ 	depends on MTD_SPLIT_SUPPORT
+ 	select MTD_SPLIT
++
++config MTD_SPLIT_BINTEC_FW
++	bool "Bintec (BOSS image) firmware parser"
++	depends on MTD_SPLIT_SUPPORT
++	select MTD_SPLIT
+diff --git a/target/linux/generic/files/drivers/mtd/mtdsplit/Makefile b/target/linux/generic/files/drivers/mtd/mtdsplit/Makefile
+index e9d63c8..a98decb 100644
+--- a/target/linux/generic/files/drivers/mtd/mtdsplit/Makefile
++++ b/target/linux/generic/files/drivers/mtd/mtdsplit/Makefile
+@@ -17,3 +17,4 @@ obj-$(CONFIG_MTD_SPLIT_MINOR_FW) += mtdsplit_minor.o
+ obj-$(CONFIG_MTD_SPLIT_JIMAGE_FW) += mtdsplit_jimage.o
+ obj-$(CONFIG_MTD_SPLIT_ELF_FW) += mtdsplit_elf.o
+ obj-$(CONFIG_MTD_SPLIT_H3C_VFS) += mtdsplit_h3c_vfs.o
++obj-$(CONFIG_MTD_SPLIT_BINTEC_FW) += mtdsplit_bintec.o
+diff --git a/target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_bintec.c b/target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_bintec.c
+new file mode 100644
+index 0000000..40a2271
+--- /dev/null
++++ b/target/linux/generic/files/drivers/mtd/mtdsplit/mtdsplit_bintec.c
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Bintec BOSS firmware partition parser
++ *
++ * Copyright (C) 2017 Keyyo
++ * Author: Sebastien Decourriere <sebtx452@gmail.com>
++ * Copyright (C) 2026 Simon Wunderlich <sw@simonwunderlich.de>
++ *
++ * The bootmonitor of the Bintec elmeg RS series boots a gzip-compressed
++ * image that sits behind a 52-byte BOSS header. OpenWrt puts only the
++ * kernel behind that header, so image_length marks the end of the kernel
++ * and the rootfs follows at the next erase block.
++ */
++
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
++#include <linux/byteorder/generic.h>
++
++#include "mtdsplit.h"
++
++#define BINTEC_NR_PARTS			2
++#define BOSS_MAGIC_CLOSEDEYEVISUAL	"TELDAT ClosedEyeVisual"
++#define BOSS_MAGIC_CHAOSENDDRAGON	"BINTEC ChaosEndDragon"
++
++struct boss_header {
++	char magic[23];
++	__be32 fw_version;
++	u8 image_type;
++	__be32 image_version;
++	__be32 image_length;
++	__be32 unknown1;
++	__be32 unknown2;
++	__be32 crc32;
++	__be32 unknown3;
++} __packed;
++
++static int mtdsplit_parse_bintec(struct mtd_info *master,
++				 const struct mtd_partition **pparts,
++				 struct mtd_part_parser_data *data)
++{
++	struct boss_header hdr;
++	size_t retlen;
++	size_t kernel_size, rootfs_offset;
++	u32 image_length;
++	struct mtd_partition *parts;
++	int err;
++
++	err = mtd_read(master, 0, sizeof(hdr), &retlen, (void *)&hdr);
++	if (err)
++		return err;
++
++	if (retlen != sizeof(hdr))
++		return -EIO;
++
++	if (strncmp(hdr.magic, BOSS_MAGIC_CLOSEDEYEVISUAL, sizeof(hdr.magic)) &&
++	    strncmp(hdr.magic, BOSS_MAGIC_CHAOSENDDRAGON, sizeof(hdr.magic)))
++		return -EINVAL;
++
++	image_length = be32_to_cpu(hdr.image_length);
++	if (image_length > master->size - sizeof(hdr))
++		return -EINVAL;
++
++	kernel_size = mtd_roundup_to_eb(sizeof(hdr) + image_length, master);
++	if (kernel_size >= master->size)
++		return -EINVAL;
++
++	err = mtd_find_rootfs_from(master, kernel_size, master->size,
++				   &rootfs_offset, NULL);
++	if (err)
++		return err;
++
++	parts = kcalloc(BINTEC_NR_PARTS, sizeof(*parts), GFP_KERNEL);
++	if (!parts)
++		return -ENOMEM;
++
++	parts[0].name = KERNEL_PART_NAME;
++	parts[0].offset = 0;
++	parts[0].size = rootfs_offset;
++
++	parts[1].name = ROOTFS_PART_NAME;
++	parts[1].offset = rootfs_offset;
++	parts[1].size = master->size - rootfs_offset;
++
++	*pparts = parts;
++	return BINTEC_NR_PARTS;
++}
++
++static const struct of_device_id mtdsplit_bintec_of_match_table[] = {
++	{ .compatible = "bintec,boss-firmware" },
++	{},
++};
++
++static struct mtd_part_parser mtdsplit_bintec_parser = {
++	.owner = THIS_MODULE,
++	.name = "bintec-fw",
++	.of_match_table = mtdsplit_bintec_of_match_table,
++	.parse_fn = mtdsplit_parse_bintec,
++	.type = MTD_PARSER_TYPE_FIRMWARE,
++};
++
++module_mtd_part_parser(mtdsplit_bintec_parser);
+diff --git a/target/linux/lantiq/files/arch/mips/boot/dts/lantiq/vr9_bintec_rs353.dts b/target/linux/lantiq/files/arch/mips/boot/dts/lantiq/vr9_bintec_rs353.dts
+new file mode 100644
+index 0000000..0342667
+--- /dev/null
++++ b/target/linux/lantiq/files/arch/mips/boot/dts/lantiq/vr9_bintec_rs353.dts
+@@ -0,0 +1,343 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
++
++#include "vr9.dtsi"
++
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
++#include <dt-bindings/mips/lantiq_rcu_gphy.h>
++
++/ {
++	compatible = "bintec,rs353", "lantiq,xway", "lantiq,vr9";
++	model = "bintec elmeg RS353";
++
++	chosen {
++		bootargs = "console=ttyLTQ0,115200";
++	};
++
++	aliases {
++		led-boot = &led_status;
++		led-failsafe = &led_status;
++		led-running = &led_status;
++		led-upgrade = &led_status;
++		led-dsl = &led_dsl;
++		led-wifi = &led_wlan;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led_status: led-status {
++			function = LED_FUNCTION_STATUS;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&gpio 12 GPIO_ACTIVE_LOW>;
++			default-state = "keep";
++		};
++
++		led-usb {
++			function = LED_FUNCTION_USB;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&gpio 11 GPIO_ACTIVE_LOW>;
++			trigger-sources = <&ehci_port1>, <&ehci_port2>;
++			linux,default-trigger = "usbport";
++		};
++
++		led_dsl: led-dsl {
++			function = LED_FUNCTION_WAN;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&gpio 8 GPIO_ACTIVE_LOW>;
++		};
++
++		led_wlan: led-wlan {
++			function = LED_FUNCTION_WLAN;
++			color = <LED_COLOR_ID_GREEN>;
++			gpios = <&gpio 28 GPIO_ACTIVE_LOW>;
++		};
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x8000000>;	/* 128 MB, confirmed by bootmonitor selftest */
++	};
++
++	i2c: i2c {
++		compatible = "i2c-gpio";
++		sda-gpios = <&gpio 20 (GPIO_ACTIVE_HIGH|GPIO_OPEN_DRAIN)>;
++		scl-gpios = <&gpio 19 (GPIO_ACTIVE_HIGH|GPIO_OPEN_DRAIN)>;
++		i2c-gpio,delay-us = <2>;	/* ~100 kHz */
++
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		rtc@30 {
++			compatible = "sii,s35390a";
++			reg = <0x30>;
++		};
++	};
++
++	keys {
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
++
++		reset {
++			label = "reset";
++			gpios = <&gpio 34 GPIO_ACTIVE_LOW>;
++			linux,code = <KEY_RESTART>;
++		};
++
++		function {
++			label = "function";
++			gpios = <&gpio 35 GPIO_ACTIVE_LOW>;
++			linux,code = <BTN_0>;
++		};
++	};
++
++	usb_vbus: regulator-usb-vbus {
++		compatible = "regulator-fixed";
++
++		regulator-name = "USB_VBUS";
++
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++
++		gpios = <&gpio 14 GPIO_ACTIVE_LOW>;
++	};
++};
++
++&eth0 {
++	nvmem-cells = <&macaddr_boardconfig_428 0>;
++	nvmem-cell-names = "mac-address";
++};
++
++/*
++ * The bootmonitor does not initialise the GPHYs. Without also pulsing their
++ * second reset in RST_REQ2, one of them randomly fails to start its firmware
++ * after a cold boot and never appears on the MDIO bus.
++ */
++&gphy0 {
++	lantiq,gphy-mode = <GPHY_MODE_GE>;
++	resets = <&reset0 31 30>, <&reset1 7 7>;
++	reset-names = "gphy", "gphy2";
++};
++
++&gphy1 {
++	lantiq,gphy-mode = <GPHY_MODE_GE>;
++	resets = <&reset0 29 28>, <&reset1 6 6>;
++	reset-names = "gphy", "gphy2";
++};
++
++&gpio {
++	pinctrl-names = "default";
++	pinctrl-0 = <&state_default>;
++
++	state_default: pinmux {
++		i2c {
++			lantiq,pins = "io19", "io20";
++			lantiq,open-drain;
++			lantiq,pull = <2>;
++		};
++	};
++};
++
++&gswip {
++	pinctrl-0 = <&mdio_pins>;
++	pinctrl-names = "default";
++};
++
++/*
++ * Each RJ45 jack has a green LED in its left corner (LED2) and a
++ * green/yellow LED in its right corner (LED1 green, LED0 yellow).
++ */
++&gswip_mdio {
++	phy0: ethernet-phy@0 {
++		reg = <0x0>;
++		rx-internal-delay-ps = <2000>;
++		tx-internal-delay-ps = <2000>;
++		lantiq,led0h = <0x20>;
++		lantiq,led0l = <0x00>;
++		lantiq,led1h = <0x40>;
++		lantiq,led1l = <0x00>;
++		lantiq,led2h = <0x70>;
++		lantiq,led2l = <0x03>;
++	};
++
++	phy1: ethernet-phy@1 {
++		reg = <0x1>;
++		rx-internal-delay-ps = <2000>;
++		tx-internal-delay-ps = <2000>;
++		lantiq,led0h = <0x20>;
++		lantiq,led0l = <0x00>;
++		lantiq,led1h = <0x40>;
++		lantiq,led1l = <0x00>;
++		lantiq,led2h = <0x70>;
++		lantiq,led2l = <0x03>;
++	};
++
++	phy2: ethernet-phy@2 {
++		reg = <0x2>;
++		rx-internal-delay-ps = <2000>;
++		tx-internal-delay-ps = <2000>;
++		lantiq,led0h = <0x20>;
++		lantiq,led0l = <0x00>;
++		lantiq,led1h = <0x40>;
++		lantiq,led1l = <0x00>;
++		lantiq,led2h = <0x70>;
++		lantiq,led2l = <0x03>;
++	};
++
++	phy11: ethernet-phy@11 {
++		reg = <0x11>;
++		lantiq,led0h = <0x20>;
++		lantiq,led0l = <0x00>;
++		lantiq,led1h = <0x40>;
++		lantiq,led1l = <0x00>;
++		lantiq,led2h = <0x70>;
++		lantiq,led2l = <0x03>;
++	};
++
++	phy13: ethernet-phy@13 {
++		reg = <0x13>;
++		lantiq,led0h = <0x20>;
++		lantiq,led0l = <0x00>;
++		lantiq,led1h = <0x40>;
++		lantiq,led1l = <0x00>;
++		lantiq,led2h = <0x70>;
++		lantiq,led2l = <0x03>;
++	};
++};
++
++&gswip_ports {
++	port@0 {
++		reg = <0>;
++		label = "lan4";
++		phy-mode = "rgmii-id";
++		phy-handle = <&phy1>;
++	};
++
++	port@1 {
++		reg = <1>;
++		label = "lan3";
++		phy-mode = "rgmii-id";
++		phy-handle = <&phy0>;
++	};
++
++	port@2 {
++		reg = <2>;
++		label = "lan2";
++		phy-mode = "internal";
++		phy-handle = <&phy11>;
++	};
++
++	port@4 {
++		reg = <4>;
++		label = "lan1";
++		phy-mode = "internal";
++		phy-handle = <&phy13>;
++	};
++
++	port@5 {
++		reg = <5>;
++		label = "lan5";
++		phy-mode = "rgmii-id";
++		phy-handle = <&phy2>;
++	};
++};
++
++&localbus {
++	flash@0 {
++		/*
++		 * Unlike U-Boot, the bootmonitor enables the EBU's own
++		 * endianness swap for this chip select. The flash is then a
++		 * plain CFI flash, and the address swizzling of "lantiq,nor"
++		 * would break the CFI probe.
++		 */
++		compatible = "cfi-flash";
++		bank-width = <2>;
++		reg = <0 0x0 0x2000000>;	/* 32 MB, confirmed by bootmonitor */
++
++		partitions {
++			compatible = "fixed-partitions";
++			#address-cells = <1>;
++			#size-cells = <1>;
++
++			boardconfig: partition@0 {
++				label = "logic_config";
++				reg = <0x0 0x20000>;
++				read-only;
++
++				nvmem-layout {
++					compatible = "fixed-layout";
++					#address-cells = <1>;
++					#size-cells = <1>;
++
++					macaddr_boardconfig_428: macaddr@428 {
++						compatible = "mac-base";
++						reg = <0x428 0x6>;
++						#nvmem-cell-cells = <1>;
++					};
++				};
++			};
++
++			partition@20000 {
++				label = "logic_addr";
++				reg = <0x20000 0x20000>;
++				read-only;
++			};
++
++			partition@40000 {
++				label = "bootmonitor";
++				reg = <0x40000 0x20000>;
++				read-only;
++			};
++
++			partition@80000 {
++				label = "flash_config";
++				reg = <0x80000 0x40000>;
++				read-only;
++			};
++
++			partition@c0000 {
++				compatible = "bintec,boss-firmware";
++				label = "firmware";
++				reg = <0xc0000 0x1f40000>;
++			};
++		};
++	};
++};
++
++&pcie0 {
++	status = "okay";
++	gpio-reset = <&gpio 18 GPIO_ACTIVE_HIGH>;
++
++	pcie@0 {
++		reg = <0 0 0 0 0>;
++		#interrupt-cells = <1>;
++		#size-cells = <2>;
++		#address-cells = <3>;
++		device_type = "pci";
++
++		wifi@0,0 {
++			compatible = "pci168c,0033";
++			reg = <0 0 0 0 0>;
++			nvmem-cells = <&macaddr_boardconfig_428 9>;
++			nvmem-cell-names = "mac-address";
++		};
++	};
++};
++
++&usb_phy0 {
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++	vbus-supply = <&usb_vbus>;
++};
++
++&usb_phy1 {
++	status = "okay";
++};
++
++&usb1 {
++	status = "okay";
++	vbus-supply = <&usb_vbus>;
++};
+diff --git a/target/linux/lantiq/image/Makefile b/target/linux/lantiq/image/Makefile
+index 307d47a..b22099e 100644
+--- a/target/linux/lantiq/image/Makefile
++++ b/target/linux/lantiq/image/Makefile
+@@ -79,6 +79,54 @@ define Build/prepend-loader-okli
+ 	mv "$@.new" "$@"
+ endef
+ 
++# Bintec elmeg RS-series (BOSS bootmonitor, no U-Boot)
++#
++# The bootmonitor gunzips the image behind a 52-byte BOSS header into RAM and
++# jumps straight to it, so the kernel is wrapped in the lzma-loader.
++#
++# BOARD selects the watchdog quirk in lzma-loader/src/board-lantiq.c. It is
++# passed after loader-common's BOARD="$(BOARDNAME)" (= "Lantiq"), and the
++# later assignment wins.
++#
++# KERNEL_CMDLINE must be set. Without it the loader leaves a0-a3 exactly as the
++# bootmonitor left them and passes them straight to the kernel. lantiq's
++# prom_init() reads fw_arg0/fw_arg1 as argc/argv and walks them, which faults on
++# BOSS's leftover register values - and that happens before setup_early_printk(),
++# so the board just goes silent after "Starting kernel". Setting this makes the
++# loader hand over a proper argv instead.
++define Build/bintec-loader
++	$(call Build/loader-common, \
++		LOADER_DATA="$@" \
++		BOARD="bintec-boss" \
++		KERNEL_CMDLINE="console=ttyLTQ0$(comma)115200")
++endef
++
++# Wrap the image in a CEV container: a 16-byte header in front of the payload,
++# gzipped, behind a placeholder for the BOSS header that mkbossimg fills in.
++#
++# The bootmonitor checks the original file name recorded in the gzip header,
++# so the intermediate file must literally be named "boss.bin" and gzip must
++# not be given -n. Pin the mtime instead to keep the image reproducible.
++define Build/bintec-cev
++	rm -rf $@.cev
++	mkdir -p $@.cev
++	printf '\020\000\000\002\000\000\000\000\103\105\126\000\000\000\000\000' > $@.cev/boss.bin
++	cat $@ >> $@.cev/boss.bin
++	$(if $(SOURCE_DATE_EPOCH),touch -d @$(SOURCE_DATE_EPOCH) $@.cev/boss.bin)
++	gzip -f $@.cev/boss.bin
++	dd if=/dev/zero of=$@.cev/img bs=52 count=1 2>/dev/null
++	cat $@.cev/boss.bin.gz >> $@.cev/img
++	# pad to the flash sector size
++	dd if=$@.cev/img of=$@ bs=131072 conv=sync 2>/dev/null
++	rm -rf $@.cev
++endef
++
++define Build/bintec-boss-header
++	mkbossimg $(BINTEC_BOARD) $@ $@.new
++	mv $@.new $@
++endef
++
++DEVICE_VARS += BINTEC_BOARD
+ DEVICE_VARS += SIGNATURE MAGIC CRC32_POLY LOADER_FLASH_OFFS
+ 
+ DTS_DIR := $(DTS_DIR)/lantiq
+diff --git a/target/linux/lantiq/image/lzma-loader/src/board-lantiq.c b/target/linux/lantiq/image/lzma-loader/src/board-lantiq.c
+index b1b4373..ae26cab 100644
+--- a/target/linux/lantiq/image/lzma-loader/src/board-lantiq.c
++++ b/target/linux/lantiq/image/lzma-loader/src/board-lantiq.c
+@@ -21,6 +21,17 @@
+ #define TXMASK          0x3F00
+ #define TXOFFSET        8
+ 
++#ifdef CONFIG_BOARD_BINTEC_BOSS
++/*
++ * The Bintec BOSS bootmonitor arms the hardware watchdog before handing
++ * control to the image. The kernel does not pick it up early enough, so the
++ * board would reset while still decompressing. Turn it off here.
++ */
++#define LTQ_WDT_MEMBASE_CR	0xbf8803f0	/* membase + control register */
++#define LTQ_WDT_PW1		0x00BE0000
++#define LTQ_WDT_PW2		0x00DC0000
++#endif
++
+ void board_putc(char c)
+ {
+ 	while ((READREG(ASC_FSTAT) & TXMASK) >> TXOFFSET);
+@@ -30,4 +41,9 @@ void board_putc(char c)
+ 
+ void board_init(void)
+ {
++#ifdef CONFIG_BOARD_BINTEC_BOSS
++	/* Disable the watchdog armed by the BOSS bootmonitor */
++	WRITEREG(LTQ_WDT_MEMBASE_CR, LTQ_WDT_PW1);	/* first magic word */
++	WRITEREG(LTQ_WDT_MEMBASE_CR, LTQ_WDT_PW2);	/* power off WDT */
++#endif
+ }
+diff --git a/target/linux/lantiq/image/vr9.mk b/target/linux/lantiq/image/vr9.mk
+index 05999e4..406f891 100644
+--- a/target/linux/lantiq/image/vr9.mk
++++ b/target/linux/lantiq/image/vr9.mk
+@@ -286,6 +286,24 @@ define Device/avm_fritz7490-micron
+ endef
+ TARGET_DEVICES += avm_fritz7490-micron
+ 
++define Device/bintec_rs353
++  $(Device/dsa-migration)
++  DEVICE_VENDOR := bintec elmeg
++  DEVICE_MODEL := RS353
++  BINTEC_BOARD := rs353
++  # Only the kernel sits behind the BOSS header, so the bootmonitor's CRC check
++  # covers data that never changes once flashed. The rootfs follows behind it.
++  KERNEL := kernel-bin | append-dtb | lzma | bintec-loader | bintec-cev | \
++	bintec-boss-header
++  KERNEL_INITRAMFS := $$(KERNEL)
++  IMAGES := sysupgrade.bin factory.cev
++  IMAGE/factory.cev := append-kernel | append-rootfs | pad-rootfs | check-size
++  IMAGE_SIZE := 32000k
++  DEVICE_PACKAGES := kmod-usb-dwc2 kmod-usb-ledtrig-usbport kmod-i2c-gpio \
++	kmod-rtc-s35390a kmod-ath9k wpad-basic-mbedtls
++endef
++TARGET_DEVICES += bintec_rs353
++
+ define Device/bt_homehub-v5a
+   $(Device/dsa-migration)
+   $(Device/NAND)
+diff --git a/target/linux/lantiq/xrx200/base-files/etc/board.d/02_network b/target/linux/lantiq/xrx200/base-files/etc/board.d/02_network
+index bf90757..ea1d2c0 100644
+--- a/target/linux/lantiq/xrx200/base-files/etc/board.d/02_network
++++ b/target/linux/lantiq/xrx200/base-files/etc/board.d/02_network
+@@ -11,7 +11,8 @@ lantiq_setup_interfaces()
+ 	local board="$1"
+ 
+ 	case "$board" in
+-	arcadyan,arv7519rw22)
++	arcadyan,arv7519rw22|\
++	bintec,rs353)
+ 		ucidef_set_interface_lan "lan1 lan2 lan3 lan4 lan5"
+ 		;;
+ 	arcadyan,vgv7510kw22-brn|\
+diff --git a/target/linux/lantiq/xrx200/config-6.6 b/target/linux/lantiq/xrx200/config-6.6
+index 4819c96..64dd187 100644
+--- a/target/linux/lantiq/xrx200/config-6.6
++++ b/target/linux/lantiq/xrx200/config-6.6
+@@ -42,7 +42,9 @@ CONFIG_MTD_NAND_ECC=y
+ CONFIG_MTD_NAND_ECC_SW_HAMMING=y
+ CONFIG_MTD_NAND_PLATFORM=y
+ CONFIG_MTD_NAND_XWAY=y
++CONFIG_MTD_PHYSMAP=y
+ CONFIG_MTD_RAW_NAND=y
++CONFIG_MTD_SPLIT_BINTEC_FW=y
+ CONFIG_MTD_UBI=y
+ CONFIG_MTD_UBI_BEB_LIMIT=20
+ CONFIG_MTD_UBI_BLOCK=y
+diff --git a/tools/firmware-utils/patches/0001-mkbossimg-add-tool-for-Bintec-BOSS-firmware-images.patch b/tools/firmware-utils/patches/0001-mkbossimg-add-tool-for-Bintec-BOSS-firmware-images.patch
+new file mode 100644
+index 0000000..ed3930a
+--- /dev/null
++++ b/tools/firmware-utils/patches/0001-mkbossimg-add-tool-for-Bintec-BOSS-firmware-images.patch
+@@ -0,0 +1,252 @@
++From b2a93c6f77bac3a6525e93b383c987b073b4633b Mon Sep 17 00:00:00 2001
++From: Simon Wunderlich <sw@simonwunderlich.de>
++Date: Thu, 17 Sep 2026 15:17:27 +0200
++Subject: [PATCH] mkbossimg: add tool for Bintec BOSS firmware images
++
++The bootmonitor of Bintec elmeg RS-series routers (RS123, RS230, RS353)
++expects a 52-byte BOSS header in front of a gzip-compressed image: a
++23-byte magic string identifying the board family, followed by
++fw_version, image_type, image_version, image_length, a CRC32 over the
++payload and two vendor fields, all big-endian.
++
++No existing tool produces this. mkbrnimg, from which this is derived,
++writes a 12-byte trailing footer plus a signature string instead.
++
++The input is expected to carry a 52-byte placeholder header so the
++payload stays aligned to the flash sector size; it is skipped, and length
++and CRC are computed over the remainder. The CRC is the plain zlib CRC32.
++
++Output was verified byte-for-byte against the original implementation
++from armSeb/openwrt-RS353, and the header layout was cross-checked
++against a genuine vendor firmware image.
++
++Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
++Link: https://github.com/openwrt/firmware-utils/pull/78
++Signed-off-by: Jonas Jelonek <jonas@jonasjelonek.de>
++---
++ CMakeLists.txt  |   1 +
++ src/mkbossimg.c | 200 ++++++++++++++++++++++++++++++++++++++++++++++++
++ 2 files changed, 201 insertions(+)
++ create mode 100644 src/mkbossimg.c
++
++diff --git a/CMakeLists.txt b/CMakeLists.txt
++index f6ed6de..b88a8ae 100644
++--- a/CMakeLists.txt
+++++ b/CMakeLists.txt
++@@ -55,6 +55,7 @@ FW_UTIL(linksys-addfwhdr src/cyg_crc32.c "" "")
++ FW_UTIL(lxlfw "" "" "")
++ FW_UTIL(lzma2eva "" "" "${ZLIB_LIBRARIES}")
++ FW_UTIL(makeamitbin "" "" "")
+++FW_UTIL(mkbossimg "" "" "${ZLIB_LIBRARIES}")
++ FW_UTIL(mkbrncmdline "" "" "")
++ FW_UTIL(mkbrnimg "" "" "")
++ FW_UTIL(mkbuffaloimg "" "" "")
++diff --git a/src/mkbossimg.c b/src/mkbossimg.c
++new file mode 100644
++index 0000000..4fcaf1a
++--- /dev/null
+++++ b/src/mkbossimg.c
++@@ -0,0 +1,200 @@
+++// SPDX-License-Identifier: GPL-2.0-only
+++/*
+++ * mkbossimg - wrap a firmware image in a Bintec/Teldat BOSS header
+++ *
+++ * Copyright (C) 2009-2013 Sebastien Decourriere <sebtx452@gmail.com>
+++ * Copyright (C) 2026 Simon Wunderlich <sw@simonwunderlich.de>
+++ * Based on mkbrnimg.c
+++ *
+++ * The BOSS bootmonitor found on Bintec elmeg RS-series routers expects a
+++ * 52-byte big-endian header in front of a gzip-compressed image. The board
+++ * family is identified by a magic string, which the bootmonitor reports as
+++ * "Identification" under "Show System Information".
+++ *
+++ * The input file is expected to carry a 52-byte placeholder header, so that
+++ * the payload behind the real header stays aligned to the flash sector size.
+++ * The placeholder is skipped; length and CRC are computed over the remainder.
+++ */
+++
+++#include <arpa/inet.h>
+++#include <errno.h>
+++#include <fcntl.h>
+++#include <inttypes.h>
+++#include <stdio.h>
+++#include <stdlib.h>
+++#include <string.h>
+++#include <sys/mman.h>
+++#include <sys/stat.h>
+++#include <unistd.h>
+++#include <zlib.h>
+++
+++/* Image types */
+++#define IMG_TYPE_BOSS		0x00 /* Compressed BOSS */
+++#define IMG_TYPE_UBOSS		0x01 /* Uncompressed BOSS (uBoss) */
+++#define IMG_TYPE_LOGIC		0x02 /* Logic aka first bootloader */
+++#define IMG_TYPE_BOOTMON	0x03 /* Bootmonitor aka second bootloader */
+++#define IMG_TYPE_FIRMWARE	0x04 /* Firmware (unknown) */
+++
+++#define IMG_VER		0x00000000
+++
+++/*
+++ * In vendor images the two fields called "unknown" here hold the length and
+++ * CRC of an uncompressed section. For gzip images the bootmonitor accepts the
+++ * values below, which is what the original tool always wrote.
+++ */
+++#define UNKNOWN_1	0x00FA0524
+++#define UNKNOWN_2	0x00000000
+++#define UNKNOWN_3	0x00000000
+++
+++/* Version 42, high enough that the vendor web UI accepts the upgrade */
+++#define FW_VERSION	0x002A0000
+++
+++#define MAGIC_CHAOSENDDRAGON	"BINTEC ChaosEndDragon"
+++#define MAGIC_CLOSEDEYEVISUAL	"TELDAT ClosedEyeVisual"
+++
+++struct boss_header {
+++	char magic[23];
+++	uint32_t fw_version;
+++	uint8_t image_type;
+++	uint32_t image_version;
+++	uint32_t image_length;
+++	uint32_t unknown1;
+++	uint32_t unknown2;
+++	uint32_t crc32;
+++	uint32_t unknown3;
+++} __attribute__((packed));
+++
+++static const struct board {
+++	const char *name;
+++	const char *magic;
+++} boards[] = {
+++	/*
+++	 * Verified on the device itself via the bootmonitor's
+++	 * "Show System Information" -> "Identification:" field.
+++	 */
+++	{ "rs123", MAGIC_CLOSEDEYEVISUAL },
+++	{ "rs230", MAGIC_CHAOSENDDRAGON  },
+++	{ "rs353", MAGIC_CLOSEDEYEVISUAL },
+++};
+++
+++static void usage(const char *mess)
+++{
+++	size_t i;
+++
+++	fprintf(stderr, "Error: %s\n", mess);
+++	fprintf(stderr, "Usage: mkbossimg <board> <input file> <output file>\n");
+++	fprintf(stderr, "Supported boards:");
+++	for (i = 0; i < sizeof(boards) / sizeof(boards[0]); i++)
+++		fprintf(stderr, " %s", boards[i].name);
+++	fprintf(stderr, "\n");
+++	exit(1);
+++}
+++
+++static ssize_t write_all(int fd, const void *buf, size_t len)
+++{
+++	const char *p = buf;
+++	size_t done = 0;
+++
+++	while (done < len) {
+++		ssize_t n = write(fd, p + done, len - done);
+++
+++		if (n < 0) {
+++			if (errno == EINTR)
+++				continue;
+++			return -1;
+++		}
+++		done += (size_t)n;
+++	}
+++	return (ssize_t)done;
+++}
+++
+++int main(int argc, char **argv)
+++{
+++	const char *board_name, *in_path, *out_path;
+++	const char *magic = NULL;
+++	struct boss_header hdr;
+++	struct stat st;
+++	char *map, *payload;
+++	size_t payload_len;
+++	uint32_t crc;
+++	size_t i;
+++	int fd, outfd;
+++
+++	if (argc != 4)
+++		usage("wrong number of arguments");
+++
+++	board_name = argv[1];
+++	in_path = argv[2];
+++	out_path = argv[3];
+++
+++	for (i = 0; i < sizeof(boards) / sizeof(boards[0]); i++) {
+++		if (strcmp(board_name, boards[i].name) == 0) {
+++			magic = boards[i].magic;
+++			break;
+++		}
+++	}
+++	if (!magic) {
+++		fprintf(stderr, "Invalid board type '%s'\n", board_name);
+++		usage("unknown board");
+++	}
+++
+++	fd = open(in_path, O_RDONLY);
+++	if (fd < 0 || fstat(fd, &st) < 0) {
+++		fprintf(stderr, "Error opening '%s': %s\n", in_path, strerror(errno));
+++		exit(1);
+++	}
+++	if ((size_t)st.st_size <= sizeof(hdr)) {
+++		fprintf(stderr, "Input '%s' is too small (%ju bytes)\n",
+++			in_path, (uintmax_t)st.st_size);
+++		exit(1);
+++	}
+++
+++	map = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+++	if (map == MAP_FAILED) {
+++		fprintf(stderr, "Error mapping '%s': %s\n", in_path, strerror(errno));
+++		exit(1);
+++	}
+++	close(fd);
+++
+++	/* Skip the placeholder header that pads the payload to a sector */
+++	payload = map + sizeof(hdr);
+++	payload_len = (size_t)st.st_size - sizeof(hdr);
+++
+++	if (!((unsigned char)payload[0] == 0x1F && (unsigned char)payload[1] == 0x8B)) {
+++		fprintf(stderr, "Invalid image type: expected gzip magic, got %02X %02X\n",
+++			(unsigned char)payload[0], (unsigned char)payload[1]);
+++		exit(1);
+++	}
+++
+++	memset(&hdr, 0, sizeof(hdr));
+++	strncpy(hdr.magic, magic, sizeof(hdr.magic) - 1);
+++	hdr.fw_version = htonl(FW_VERSION);
+++	hdr.image_type = IMG_TYPE_BOSS;
+++	hdr.image_version = htonl(IMG_VER);
+++	hdr.unknown1 = htonl(UNKNOWN_1);
+++	hdr.unknown2 = htonl(UNKNOWN_2);
+++	hdr.unknown3 = htonl(UNKNOWN_3);
+++
+++	crc = crc32(0, (const unsigned char *)payload, payload_len);
+++	hdr.image_length = htonl((uint32_t)payload_len);
+++	hdr.crc32 = htonl(crc);
+++
+++	fprintf(stderr, "Board '%s' magic '%s', crc32 %08x, length %08zx\n",
+++		board_name, magic, crc, payload_len);
+++
+++	outfd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+++	if (outfd < 0) {
+++		fprintf(stderr, "Error opening '%s' for writing: %s\n",
+++			out_path, strerror(errno));
+++		exit(1);
+++	}
+++	if (write_all(outfd, &hdr, sizeof(hdr)) < 0 ||
+++	    write_all(outfd, payload, payload_len) < 0) {
+++		fprintf(stderr, "Error writing '%s': %s\n", out_path, strerror(errno));
+++		exit(1);
+++	}
+++	close(outfd);
+++	munmap(map, (size_t)st.st_size);
+++
+++	return EXIT_SUCCESS;
+++}
++-- 
++2.47.3
++
